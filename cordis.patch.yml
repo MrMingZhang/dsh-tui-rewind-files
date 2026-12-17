@@ -1,0 +1,17 @@
+# Mount the plugin row. `dsh plugin --profile dsh-tui add file:<path>` pnpm-installs
+# the package and appends it to dsh.profile.bundles because package.json declares
+# `dsh.bundle.patch`; the TUI applies this insert at boot.
+#
+# keep / retentionDays / maxFileBytes / maxFiles tune snapshots and their cleanup;
+# ignore adds directory names excluded from non-git workspaces (.git, node_modules
+# and .DS_Store are always excluded). Over maxFiles the snapshot is skipped
+# entirely rather than half-taken, because restore deletes files it did not see.
+- insert:
+    - id: rewind-files
+      name: 'dsh-tui-rewind-files'
+      config:
+        keep: 200
+        retentionDays: 14
+        maxFileBytes: 5242880
+        maxFiles: 20000
+        ignore: []

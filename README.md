@@ -1,0 +1,100 @@
+# dsh-tui-rewind-files
+
+[![CI](https://github.com/MrMingZhang/dsh-tui-rewind-files/actions/workflows/ci.yml/badge.svg)](https://github.com/MrMingZhang/dsh-tui-rewind-files/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+![Node](https://img.shields.io/badge/node-%3E%3D22.15-brightgreen)
+![DSH](https://img.shields.io/badge/dsh-%E2%89%A50.3.0--rc.2-blue)
+
+给 **dsh-TUI** 自带的「时间回溯」补上**文件回退**：每条用户消息落盘时和每个回合结束时给工作区拍一份快照，在回溯确认页多出一个模式「回退会话并恢复文件」，把工作区恢复到那条消息发送时的样子。
+
+> 插件本身不发任何网络请求，快照只落在本机 `~/.dsh-tui/rewind-files/`。
+
+## 功能
+
+- **自动快照**：会话启动时拍一张基线（每个工作区只拍一次），之后在 `user/message` 与 `turn/end` 事件上生成快照。
+- **两种工作区**：git 仓库按 `.gitignore` 取跟踪 + 未跟踪文件；普通目录按文件树遍历，始终忽略 `.git`、`node_modules`、`.DS_Store` 和 `ignore` 里的目录名。
+- **影子 git 仓库**：每个工作区一份裸仓库，按内容寻址增量提交，提交挂在 `refs/snapshots/<commit>` 上防止被 gc；元数据记在同目录 `journal.jsonl`。
+- **回溯确认页预览**：选择模式前先告知「将写回 N 个、删除 M 个文件」，与快照一致时明确提示；只有确认回溯后才真正写盘。
+- **回溯 fork 的子会话**：沿会话头的 `parentSession` 链找回父会话的快照。
+- **自动清理**：按 `keep`（条数）与 `retentionDays`（天数）淘汰旧快照，孤儿对象每小时最多 `git gc` 一次。
+
+## 安装
+
+要求：dsh-TUI 提供 `tuiPluginHost` 与 `tui/rewind-prompt` / `tui/rewind-done` 决策事件接缝（`tui.dsh/v1alpha1`），已验证版本为 `@deepseek-harness-tui/dsh-tui` **0.21.3** + DSH **0.3.0-rc.2**。运行需要 Node **≥ 22.15**（读取会话头用了 `node:zlib` 的 zstd）和 `git`。
+
+```sh
+# 从 GitHub 安装到 TUI profile
+dsh plugin --profile dsh-tui add github:MrMingZhang/dsh-tui-rewind-files
+
+# 或从本地目录安装
+dsh plugin --profile dsh-tui add file:/absolute/path/to/dsh-tui-rewind-files
+```
+
+安装后重启 dsh-TUI。插件只适用于 TUI profile，不要装进 web profile。
+
+### 首次使用：授予权限
+
+插件在 `dsh-plugin.json` 里声明了 `session.rewind.intercept`（scope `tui/rewind-prompt`）。dsh-TUI 需要该组件的授权才会加载决策处理器；按 `/plugin` 面板的提示授予，或写入 `~/.dsh-tui/extension-grants.json`。
+
+## 使用
+
+1. 在 dsh-TUI 里对一条消息触发回溯（`/rewind`，或宿主提供的回溯入口）。
+2. 回溯确认页会列出模式，选择 **「回退会话并恢复文件」**。
+3. 确认后：快照里有的文件被写回该消息发送时的内容，消息之后新增的文件被删除，并提示「已恢复 N 个文件，删除 M 个此后的新文件」。
+
+## 配置
+
+默认值写在 `cordis.patch.yml` 的行配置里：
+
+| 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `keep` | `200` | 每个工作区最多保留的快照条数 |
+| `retentionDays` | `14` | 超过天数的快照在清理时丢弃 |
+| `maxFileBytes` | `5242880`（5 MiB） | 大于该值的文件不进入快照 |
+| `maxFiles` | `20000` | 待快照文件数超过该值时**整次放弃**，不拍半张快照 |
+| `ignore` | `[]` | 普通目录（非 git 仓库）额外忽略的目录名；`.git`、`node_modules`、`.DS_Store` 永远忽略 |
+
+要改配置，在 `~/.dsh/profiles/dsh-tui/cordis.patch.yml` 里用同一个行 id `rewind-files` 覆盖。`config` 是**整块替换**，未写的键会回到代码默认值而非 `cordis.patch.yml` 里的值，所以请把要保留的键一并写上：
+
+```yaml
+- id: rewind-files
+  config:
+    keep: 100
+    retentionDays: 7
+    maxFileBytes: 5242880
+    maxFiles: 20000
+    ignore:
+      - dist
+      - coverage
+```
+
+环境变量（主要给测试用）：
+
+- `DSH_REWIND_FILES_HOME`：快照存储根目录，默认 `~/.dsh-tui/rewind-files`
+- `DSH_REWIND_FILES_SESSIONS`：会话目录根，用于解析 `parentSession`，默认 `~/.dsh/sessions`
+
+## 数据与限制
+
+- 快照存储在 `~/.dsh-tui/rewind-files/<sha1(工作区路径) 前 16 位>/`：`repo.git`（裸仓库）、`journal.jsonl`、`manifest.json`。
+- **不是完整备份**：超过 `maxFileBytes` 的文件、被 `.gitignore` 忽略的文件（git 仓库内）、`node_modules` / `.git` 不会进入快照；恢复时删的是「快照里没有、当前工作区里仍有」的文件（同样受忽略规则约束）。
+- 快照失败只写日志告警，不阻塞会话；文件数超过 `maxFiles` 时该次快照整体跳过，回溯页不会为它提供文件恢复。
+- 恢复会用快照覆盖当前内容，**不保留消息之后的手工编辑**（预览里会明确告知数量）；建议在确认前看一眼预览。
+- 快照是异步、串行落盘的（`chain`），可能落后于极快发生的下一次输入；每个事件按 `seq` 记录，回溯定位用「该消息或其之前最近一份快照」。
+
+## 开发
+
+```sh
+# 自检：git 仓库 / 普通目录 / 保留策略 / 大小上限 / maxFiles / 预览 / 会话链
+node index.js
+# 或
+npm test
+
+# 速度基准（默认 500/5000/20000 文件）
+npm run bench
+```
+
+零运行时依赖，只用 Node 内置模块与系统 `git`。
+
+## 许可证
+
+[MIT](LICENSE)

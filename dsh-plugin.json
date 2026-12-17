@@ -1,0 +1,32 @@
+{
+  "$schema": "https://dsh.community/schemas/dsh-plugin-0.15.json",
+  "manifestVersion": "0.15",
+  "id": "dsh-tui-rewind-files",
+  "name": "dsh-tui-rewind-files",
+  "version": "0.7.2",
+  "facets": {
+    "host": {
+      "entry": "index.js",
+      "apiVersion": "v1alpha1"
+    }
+  },
+  "requires": {
+    "contracts": [
+      {
+        "apiVersion": "tui.dsh/v1alpha1",
+        "kind": "DecisionEvents"
+      }
+    ]
+  },
+  "permissions": [
+    {
+      "name": "session.rewind.intercept",
+      "scope": "tui/rewind-prompt",
+      "reason": "在回溯确认页提供「回退会话并恢复文件」模式"
+    }
+  ],
+  "contributes": {
+    "commands": []
+  },
+  "subscriptions": []
+}
