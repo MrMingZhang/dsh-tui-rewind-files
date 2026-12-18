@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.7.5] - 2026-12-19
+
+### Fixed
+
+- fork 子会话不再在恢复后补拍 `seq 0` 基线：TUI 子会话继承父会话消息并沿用父 `seq`，子会话「回溯到会话开始」（早于最早继承消息）应回到父/根会话起点基线，而非 fork 点状态。`findSnapshot` 现在忽略旧 journal 中 fork 子会话的 `seq 0` 条目并沿 `parentSession` 链回父会话快照；子会话自身事件快照不受影响。
+- 中文、空格、emoji 等路径在恢复时不再被误删（`git ls-tree` 使用 `-z`，不受 `core.quotePath` 转义影响）。
+- 超过 `maxFileBytes` 的已有文件不再在回溯时被删除，快照记录跳过的路径；旧 journal 无跳过记录时保守保留。
+- `maxFiles` 达到上限后不再用旧快照误删文件：快照写入跳过标记，`findSnapshot` 拒绝早于或等于被跳过消息的边界；回溯边界之后发生的跳过不阻止更早的回溯。
+- 空工作区（git 仓库或普通目录）在根会话开始时也拍 `seq 0` 基线，回溯到开始能正确清理之后的文件。
+- 恢复操作串入快照链，避免与排队中的快照并发导致快照记录恢复中间态。
+- 目录与断链符号链接通过 `lstat` 纳入快照，恢复时不再被误删。
+- 删除过期的 `allowStale` 预览分支，确认页与最终恢复严格使用同一快照；旧 journal 兼容行为不变。
+- `README.md` 同步说明空目录不入快照、`maxFiles`/`maxFileBytes` 跳过语义、空工作区基线仅根会话拍摄。
+
 ## [0.7.4] - 2026-12-18
 
 ### Fixed
