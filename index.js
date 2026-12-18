@@ -289,7 +289,13 @@ async function findSnapshot(cwd, sessionId, seq) {
       bestRank = rank
     }
   }
-  return best
+  if (best !== undefined) return best
+  // 回溯到「会话开始」时 boundary 比第一条消息的 seq 还小，一份都命中不了；退到链上最早的一份。
+  // ponytail: 会话开始后、第一条消息前若有编辑器改动，恢复不到那一刻，这是能拿到的最好结果。
+  const ranked = entries
+    .filter((entry) => chain.includes(entry.sessionId))
+    .sort((a, b) => a.seq - b.seq || chain.indexOf(a.sessionId) - chain.indexOf(b.sessionId))
+  return ranked[0]
 }
 
 /** 把工作区放回某份快照，并删掉此后新增的文件。 */
@@ -363,13 +369,18 @@ export function apply(ctx, config = {}) {
   }
   let chain = Promise.resolve()
 
-  // 会话启动：每个工作区的第一份快照之前先拍一张基线，保证第一个回合开始前
-  // 工作区状态已被记录。已有基线（journal 存在）就不要每次开会话都重拍。
+  // 会话启动：每个会话先拍一张 seq 0 的基线。回溯到「会话开始」的 boundary 比第一条
+  // 消息还小，没有这张基线就命中不到快照，文件恢复会被整段跳过。已有该会话的快照
+  // （恢复会话）就不再重拍。回溯 fork 出的子会话不在这里拍：此刻文件还没放回去，
+  // 它的基线在 tui/rewind-done 恢复之后补（见下），否则「会话开始」记的是恢复前的状态。
   ctx.on('session/created', (session) => {
     const cwd = session?.header?.cwd
-    if (!cwd || existsSync(storeOf(cwd).journal)) return
+    const sessionId = String(session?.id ?? '')
+    if (!cwd || !sessionId || session?.header?.parentSession) return
     chain = chain.then(async () => {
-      const skipped = await takeSnapshot(cwd, String(session.id ?? ''), 0, options)
+      const history = await readJournal(storeOf(cwd).journal)
+      if (history.some((entry) => entry.sessionId === sessionId)) return
+      const skipped = await takeSnapshot(cwd, sessionId, 0, options)
       if (skipped) ctx.logger?.warn('dsh-tui-rewind-files: 基线快照跳过（%s）', skipped)
     }).catch((error) => {
       ctx.logger?.warn('dsh-tui-rewind-files: baseline snapshot failed: %o', error)
@@ -414,15 +425,32 @@ export function apply(ctx, config = {}) {
     })
 
     host.subscribeDecision(ctx, 'tui/rewind-done', async (payload) => {
-      if (payload?.mode !== MODE_ID) return undefined
       const cwd = String(payload?.cwd ?? '')
       const sessionId = String(payload?.sourceSessionId ?? '')
       const seq = Number(payload?.boundarySeq)
-      if (!cwd || !Number.isFinite(seq)) return '没有可用的文件快照，工作区未改动'
-      const entry = await findSnapshot(cwd, sessionId, seq)
-      if (!entry) return '没有可用的文件快照，工作区未改动'
-      const { restored, removed } = await restore(cwd, entry, options)
-      return `已恢复 ${restored} 个文件${removed > 0 ? `，删除 ${removed} 个此后的新文件` : ''}`
+      let summary
+      if (payload?.mode === MODE_ID) {
+        summary = '没有可用的文件快照，工作区未改动'
+        if (cwd && Number.isFinite(seq)) {
+          const entry = await findSnapshot(cwd, sessionId, seq)
+          if (entry) {
+            const { restored, removed } = await restore(cwd, entry, options)
+            summary = `已恢复 ${restored} 个文件${removed > 0 ? `，删除 ${removed} 个此后的新文件` : ''}`
+          }
+        }
+      }
+      // 回溯 fork 出的子会话的基线：文件已放回（选了文件恢复）或就是 fork 时的状态（没选）。
+      const child = String(payload?.childSessionId ?? '')
+      if (cwd && child) {
+        chain = chain.then(async () => {
+          const history = await readJournal(storeOf(cwd).journal)
+          if (history.some((entry) => entry.sessionId === child)) return
+          await takeSnapshot(cwd, child, 0, options)
+        }).catch((error) => {
+          ctx.logger?.warn('dsh-tui-rewind-files: fork baseline snapshot failed: %o', error)
+        })
+      }
+      return summary
     })
   }
 
@@ -540,11 +568,55 @@ async function selfCheck() {
   try {
     const inherited = await findSnapshot(delta, 'child', 30)
     if (!inherited || inherited.sessionId !== 's6' || inherited.seq !== 30) throw new Error(`session chain: wrong snapshot ${JSON.stringify(inherited)}`)
+    // 回溯到会话开始：boundary 小于链上所有快照的 seq，要退到最早的一份，而不是什么都不返回。
+    const start = await findSnapshot(delta, 'child', 4)
+    if (!start || start.sessionId !== 's6' || start.seq !== 30) throw new Error(`session start: wrong snapshot ${JSON.stringify(start)}`)
+    // 新会话的 seq 0 基线优先于祖先的最早快照。
+    await takeSnapshot(delta, 'child', 0, options)
+    const own = await findSnapshot(delta, 'child', 4)
+    if (!own || own.sessionId !== 'child' || own.seq !== 0) throw new Error(`session baseline: wrong snapshot ${JSON.stringify(own)}`)
   } finally {
     delete process.env.DSH_REWIND_FILES_SESSIONS
   }
 
-  console.log('ok: git / plain dir / retention / size cap / maxFiles / preview')
+  // 8) 插件钩子：新会话拍 seq 0 基线；回溯 fork 的子会话基线要等文件恢复之后再拍。
+  const hookWs = join(base, 'hooks')
+  await mkdir(hookWs, { recursive: true })
+  const handlers = {}
+  const decisions = {}
+  apply({ on: (name, fn) => { (handlers[name] ??= []).push(fn) }, get: () => ({ subscribeDecision: (_ctx, name, fn) => { decisions[name] = fn } }) }, {})
+  const created = (id, parent) => {
+    for (const fn of handlers['session/created']) fn({ id, header: { cwd: hookWs, ...(parent ? { parentSession: parent } : {}) } })
+  }
+  const settle = async (find) => {
+    const deadline = Date.now() + 5000
+    for (;;) {
+      const found = await find()
+      if (found) return found
+      if (Date.now() > deadline) throw new Error('hook: snapshot never landed')
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+  }
+  await writeFile(join(hookWs, 'a.txt'), 'v1\n')
+  created('p1')
+  if ((await settle(() => findSnapshot(hookWs, 'p1', 0))).seq !== 0) throw new Error('hook: new session has no seq 0 baseline')
+  await writeFile(join(hookWs, 'a.txt'), 'v2\n')
+  handlers['session/event'][0]({ id: 'p1', header: { cwd: hookWs } }, { type: 'turn/end', seq: 9 })
+  await settle(() => findSnapshot(hookWs, 'p1', 9))
+  created('c1', 'p1')
+  if (!/已恢复/.test(String(await decisions['tui/rewind-done']({ mode: MODE_ID, cwd: hookWs, sourceSessionId: 'p1', boundarySeq: 4, childSessionId: 'c1' })))) throw new Error('hook: rewind-done did not restore')
+  const childStart = await settle(async () => {
+    const entry = await findSnapshot(hookWs, 'c1', 4)
+    return entry?.sessionId === 'c1' ? entry : undefined
+  })
+  const { stdout: seen } = await git(['--git-dir', storeOf(hookWs).gitDir, 'show', `${childStart.commit}:a.txt`])
+  if (seen !== 'v1\n') throw new Error(`hook: fork baseline recorded ${JSON.stringify(seen)} (pre-restore state)`)
+  // 工作区已有旧会话的 journal 时，新会话也必须有自己的 seq 0（用户报的 bug 就是这条）。
+  await writeFile(join(hookWs, 'a.txt'), 'v3\n')
+  created('p2')
+  if ((await settle(() => findSnapshot(hookWs, 'p2', 0))).sessionId !== 'p2') throw new Error('hook: new session took no baseline when journal already existed')
+
+  console.log('ok: git / plain dir / retention / size cap / maxFiles / preview / hooks')
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

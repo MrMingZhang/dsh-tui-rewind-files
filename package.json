@@ -1,6 +1,6 @@
 {
   "name": "@mrmingzhang/dsh-tui-rewind-files",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "description": "File restore for dsh-TUI's built-in rewind: snapshot the workspace per user message, restore it on a rewind.",
   "license": "MIT",
   "author": "MrMingZhang",
@@ -20,7 +20,8 @@
   "exports": {
     ".": "./index.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
   },
   "files": [
     "index.js",
@@ -29,7 +30,8 @@
     "dsh-plugin.json",
     "LICENSE",
     "README.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "locale"
   ],
   "dsh": {
     "bundle": {

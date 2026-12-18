@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "dsh-tui-rewind-files",
+    "description": "dsh-TUI 内置回退的文件恢复：按每条用户消息给工作区拍快照，回退时把文件恢复到那一刻。"
+  }
+}

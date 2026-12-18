@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "dsh-tui-rewind-files",
+    "description": "File restore for dsh-TUI's built-in rewind: snapshot the workspace per user message, restore it on a rewind."
+  }
+}
