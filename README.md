@@ -1,6 +1,7 @@
 # dsh-tui-rewind-files
 
 [![CI](https://github.com/MrMingZhang/dsh-tui-rewind-files/actions/workflows/ci.yml/badge.svg)](https://github.com/MrMingZhang/dsh-tui-rewind-files/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/dsh-tui-rewind-files.svg)](https://www.npmjs.com/package/dsh-tui-rewind-files)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Node](https://img.shields.io/badge/node-%3E%3D22.15-brightgreen)
 ![DSH](https://img.shields.io/badge/dsh-%E2%89%A50.3.0--rc.2-blue)
@@ -23,7 +24,10 @@
 要求：dsh-TUI 提供 `tuiPluginHost` 与 `tui/rewind-prompt` / `tui/rewind-done` 决策事件接缝（`tui.dsh/v1alpha1`），已验证版本为 `@deepseek-harness-tui/dsh-tui` **0.21.3** + DSH **0.3.0-rc.2**。运行需要 Node **≥ 22.15**（读取会话头用了 `node:zlib` 的 zstd）和 `git`。
 
 ```sh
-# 从 GitHub 安装到 TUI profile
+# 从 npm 安装到 TUI profile
+dsh plugin --profile dsh-tui add dsh-tui-rewind-files
+
+# 或从 GitHub 源码安装
 dsh plugin --profile dsh-tui add github:MrMingZhang/dsh-tui-rewind-files
 
 # 或从本地目录安装
