@@ -14,9 +14,9 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createReadStream, existsSync } from 'node:fs'
-import { mkdir, opendir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, opendir, readFile, readdir, rm, rmdir, symlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { createZstdDecompress, zstdCompressSync } from 'node:zlib'
@@ -79,19 +79,38 @@ async function workspaceFiles(cwd, ignore, limit) {
   return (await gitFiles(cwd, limit)) ?? walkFiles(cwd, ignore, limit)
 }
 
-/** 过滤掉已消失和超大的文件，返回 path 与 stat 签名（增量快照用）。 */
+/** 过滤掉已消失和超大的文件，返回 path/stat 签名（增量快照用）与因超限未收录的路径。 */
 async function presentEntries(cwd, files, maxBytes) {
+  const skipped = []
   const out = await mapLimit(files, 32, async (file) => {
     try {
-      const info = await stat(join(cwd, file))
-      if (!info.isFile() || info.size > maxBytes) return undefined
+      const info = await lstat(join(cwd, file))
+      // 符号链接（文件/目录/断链）按条目录入、不做大小过滤：git 能原样存 symlink blob。
+      if (info.isSymbolicLink()) return { path: file, sig: `link:${info.size}:${info.mtimeMs}` }
+      if (!info.isFile()) return undefined
+      if (info.size > maxBytes) {
+        // 记下超限路径：恢复时不能把它当成「快照之后新增」的文件删掉。
+        skipped.push(file)
+        return undefined
+      }
       return { path: file, sig: `${info.size}:${info.mtimeMs}` }
     } catch {
       // 快照期间被删/移走：跳过
       return undefined
     }
   })
-  return out.filter(Boolean)
+  return { entries: out.filter(Boolean), skipped: skipped.sort() }
+}
+
+/** cwd 是否可枚举：读不到时不能把「没有文件」当成空工作区，否则空树快照会把目录清空。 */
+async function canList(dir) {
+  try {
+    const handle = await opendir(dir)
+    await handle.close()
+    return true
+  } catch {
+    return false
+  }
 }
 
 /** path → stat 签名；读不到就返回 undefined，调用方退回全量快照。 */
@@ -147,15 +166,38 @@ async function maybeGc({ dir, gitDir }, dropped) {
   await writeFile(stamp, String(Date.now()))
 }
 
+/** 落一条 journal 记录（快照或「跳过快照」标记），顺带执行 keep/retention 与 refs 清理。 */
+async function recordEntry(store, history, entry, options) {
+  const { gitDir, journal } = store
+  const cutoff = Date.now() - options.retentionDays * DAY
+  const kept = [...history, entry].filter((item) => item.at >= cutoff).slice(-options.keep)
+  for (const item of history) {
+    if (!item.commit || kept.some((next) => next.commit === item.commit)) continue
+    await git(['--git-dir', gitDir, 'update-ref', '-d', `refs/snapshots/${item.commit}`]).catch(() => {})
+  }
+  await writeFile(journal, `${kept.map((item) => JSON.stringify(item)).join('\n')}\n`)
+  await maybeGc(store, history.length + 1 - kept.length)
+  return kept
+}
+
 async function takeSnapshot(cwd, sessionId, seq, options) {
-  // 文件数超上限就整体放弃：半张快照的回溯会把它没收录的文件当“新增”删掉。
-  const { files: listed, truncated } = await workspaceFiles(cwd, options.ignore, options.maxFiles)
-  if (truncated) return 'too-many-files'
-  const entries = await presentEntries(cwd, listed, options.maxFileBytes)
-  if (entries.length === 0) return
   const store = storeOf(cwd)
   const { dir, gitDir, journal } = store
   await mkdir(dir, { recursive: true })
+  const history = await readJournal(journal)
+  // 没有 commit 的条目是「跳过快照」标记，只用来挡住更旧的快照，不能当增量基线。
+  const prev = history.filter((entry) => entry.commit).at(-1)
+  // 文件数超上限就整体放弃：半张快照的回溯会把它没收录的文件当“新增”删掉。
+  // 但要留一条标记，findSnapshot 见到它就不会退到更旧的快照去恢复。
+  const { files: listed, truncated } = await workspaceFiles(cwd, options.ignore, options.maxFiles)
+  if (truncated) {
+    await recordEntry(store, history, { sessionId, seq, at: Date.now(), skipped: 'too-many-files' }, options)
+    return 'too-many-files'
+  }
+  const { entries, skipped } = await presentEntries(cwd, listed, options.maxFileBytes)
+  // 空工作区也要落一份空树基线，「回溯到会话开始」才能把第一回合新建的文件删掉；
+  // 但 cwd 读不到时不能当成空工作区，否则一张空树会把整个目录清空。
+  if (entries.length === 0 && !(await canList(cwd))) return 'cwd-unreadable'
   if (!existsSync(gitDir)) await git(['init', '--quiet', '--bare', gitDir])
 
   const pathsFile = join(dir, `paths-${process.pid}-${Date.now()}.tmp`)
@@ -167,8 +209,6 @@ async function takeSnapshot(cwd, sessionId, seq, options) {
     GIT_COMMITTER_NAME: 'dsh-tui-rewind-files',
     GIT_COMMITTER_EMAIL: 'rewind-files@localhost',
   }
-  const history = await readJournal(journal)
-  const prev = history.at(-1)
   const manifest = prev ? await readManifest(manifestFile) : undefined
   const sigs = new Map(entries.map((entry) => [entry.path, entry.sig]))
 
@@ -207,18 +247,13 @@ async function takeSnapshot(cwd, sessionId, seq, options) {
       commit = await commitSnapshot(false)
     }
     await writeFile(manifestFile, JSON.stringify(Object.fromEntries(sigs)))
-    const cutoff = Date.now() - options.retentionDays * DAY
-    const kept = [...history, { commit, sessionId, seq, at: Date.now(), files: entries.length }]
-      .filter((entry) => entry.at >= cutoff)
-      .slice(-options.keep)
+    const kept = await recordEntry(store, history, {
+      commit, sessionId, seq, at: Date.now(), files: entries.length,
+      // 新条目总是带 skipped（可为空数组）：旧条目靠“有没有这个字段”走保守分支；
+      // 空数组明确表示快照时没有超限文件，快照之后新建的大文件回溯时照删。
+      skipped,
+    }, options)
     if (!delta) await ensureRefs(gitDir, cwd, kept)
-    for (const entry of history) {
-      if (kept.some((next) => next.commit === entry.commit)) continue
-      await git(['--git-dir', gitDir, 'update-ref', '-d', `refs/snapshots/${entry.commit}`], { cwd }).catch(() => {})
-    }
-
-    await writeFile(journal, `${kept.map((entry) => JSON.stringify(entry)).join('\n')}\n`)
-    await maybeGc(store, history.length + 1 - kept.length)
   } finally {
     await rm(pathsFile, { force: true })
   }
@@ -275,13 +310,19 @@ async function sessionChain(sessionId) {
   return chain
 }
 
-/** 该会话（含回溯 fork 出的祖先会话）在 seq 之前最近的一份快照；同 seq 取离当前会话更近的。 */
+/**
+ * 该会话（含回溯 fork 出的祖先会话）在 seq 之前最近的一份快照；同 seq 取离当前会话更近的。
+ * 旧 journal 里 fork 子会话的 seq 0 基线（恢复后的状态）会被忽略：子会话的「会话开始」以父/祖先快照为准。
+ */
 async function findSnapshot(cwd, sessionId, seq) {
   const entries = await readJournal(storeOf(cwd).journal)
   const chain = await sessionChain(sessionId)
   let best
   let bestRank = Number.POSITIVE_INFINITY
   for (const entry of entries) {
+    if (!entry.commit) continue
+    // fork 子会话的 seq 0 基线不代表会话开始（旧 journal 兼容）；header 里 parentSession 非空才算 fork。
+    if (entry.seq === 0 && headerCache.get(entry.sessionId)) continue
     const rank = chain.indexOf(entry.sessionId)
     if (rank < 0 || entry.seq > seq) continue
     if (best === undefined || entry.seq > best.seq || (entry.seq === best.seq && rank < bestRank)) {
@@ -289,29 +330,87 @@ async function findSnapshot(cwd, sessionId, seq) {
       bestRank = rank
     }
   }
-  if (best !== undefined) return best
   // 回溯到「会话开始」时 boundary 比第一条消息的 seq 还小，一份都命中不了；退到链上最早的一份。
   // ponytail: 会话开始后、第一条消息前若有编辑器改动，恢复不到那一刻，这是能拿到的最好结果。
   const ranked = entries
-    .filter((entry) => chain.includes(entry.sessionId))
+    .filter((entry) => entry.commit && chain.includes(entry.sessionId) && !(entry.seq === 0 && headerCache.get(entry.sessionId)))
     .sort((a, b) => a.seq - b.seq || chain.indexOf(a.sessionId) - chain.indexOf(b.sessionId))
-  return ranked[0]
+  const candidate = best ?? ranked[0]
+  if (!candidate) return undefined
+  // 候选之后、目标边界之内有过「跳过快照」（工作区文件太多没拍成），候选就比目标时刻更旧：
+  // 拿它恢复会把快照之后新增的文件当垃圾删掉，所以拒绝恢复；比边界更晚的标记与这次回溯无关。
+  // ponytail: 只比较链上标记的 seq；宁可少恢复一次也不误删文件。
+  const skippedAfter = entries.some(
+    (entry) => entry.skipped === 'too-many-files' && chain.includes(entry.sessionId)
+      && entry.seq > candidate.seq && entry.seq <= seq,
+  )
+  if (skippedAfter) return undefined
+  return candidate
+}
+
+/** 快照树里的路径集合；-z 输出 NUL 分隔的原始字节，避开 core.quotePath 对中文/空格路径的转义。 */
+async function snapshotPaths(gitDir, commit) {
+  const { stdout } = await git(['--git-dir', gitDir, 'ls-tree', '-r', '-z', '--name-only', commit])
+  return new Set(stdout.split('\0').filter(Boolean))
+}
+
+/** 恢复时要删的当前文件：不在快照树里，也不是快照时因超限未收录的。 */
+async function removableFiles(cwd, entry, options, snapshotFiles) {
+  const { files: current } = await workspaceFiles(cwd, options.ignore, Number.POSITIVE_INFINITY)
+  const skipped = Array.isArray(entry.skipped) ? new Set(entry.skipped) : undefined
+  const out = []
+  for (const file of current) {
+    if (snapshotFiles.has(file)) continue
+    if (skipped !== undefined) {
+      if (!skipped.has(file)) out.push(file)
+      continue
+    }
+    // ponytail: 旧条目没记超限文件，按当前大小保守保留——宁可留下也不误删；符号链接一律保留。
+    try {
+      const info = await lstat(join(cwd, file))
+      if (!info.isSymbolicLink() && info.size <= options.maxFileBytes) out.push(file)
+    } catch {
+      // 读不到就留着
+    }
+  }
+  return out
+}
+
+/**
+ * 删掉因恢复而变空的目录：只沿被删文件的祖先往上清。
+ * 原本为空且从未被写入的目录不会被碰到；基线时为空、之后写入过文件又被删空的目录会被一并清掉。
+ */
+async function pruneEmptyDirs(cwd, files) {
+  const dirs = [...new Set(files.map((file) => dirname(file)))].sort((a, b) => b.length - a.length)
+  for (const dir of dirs) {
+    let rel = dir
+    while (rel !== '' && rel !== '.') {
+      try {
+        await rmdir(join(cwd, rel))
+      } catch {
+        break // 非空或不存在：这条目录链到此为止
+      }
+      rel = dirname(rel)
+    }
+  }
 }
 
 /** 把工作区放回某份快照，并删掉此后新增的文件。 */
 async function restore(cwd, entry, options) {
   const { gitDir } = storeOf(cwd)
   const { overwrite } = await previewRestore(cwd, entry, options)
-  await git(['--git-dir', gitDir, '--work-tree', cwd, 'checkout', entry.commit, '--', '.'], { cwd })
-  const { stdout } = await git(['--git-dir', gitDir, 'ls-tree', '-r', '--name-only', entry.commit])
-  const snapshotFiles = new Set(stdout.split('\n').filter(Boolean))
-  const { files: current } = await workspaceFiles(cwd, options.ignore, Number.POSITIVE_INFINITY)
+  const snapshotFiles = await snapshotPaths(gitDir, entry.commit)
+  // 空树快照（会话开始时工作区为空）没有 pathspec 可 checkout，直接删当前文件即可。
+  if (snapshotFiles.size > 0) {
+    await git(['--git-dir', gitDir, '--work-tree', cwd, 'checkout', entry.commit, '--', '.'], { cwd })
+  }
+  const removable = await removableFiles(cwd, entry, options, snapshotFiles)
   let removed = 0
-  for (const file of current) {
-    if (snapshotFiles.has(file)) continue
+  for (const file of removable) {
     await rm(join(cwd, file), { force: true })
     removed += 1
   }
+  if (snapshotFiles.size === 0) await pruneEmptyDirs(cwd, removable)
   return { restored: overwrite, removed }
 }
 /** 旧版本留下的快照没有 ref，补一遍，否则定时 gc 会把它们当不可达对象清掉。 */
@@ -324,6 +423,7 @@ async function ensureRefs(gitDir, cwd, entries) {
     // 读不到就逐个补，update-ref 本身幂等
   }
   for (const entry of entries) {
+    if (!entry.commit) continue
     const ref = `refs/snapshots/${entry.commit}`
     if (known.has(ref)) continue
     await git(['--git-dir', gitDir, 'update-ref', ref, entry.commit], { cwd }).catch(() => {})
@@ -333,10 +433,8 @@ async function ensureRefs(gitDir, cwd, entries) {
 /** 预估恢复会写回几个、删几个（用临时 index 比工作区，不写任何文件）。 */
 async function previewRestore(cwd, entry, options) {
   const { gitDir } = storeOf(cwd)
-  const { stdout } = await git(['--git-dir', gitDir, 'ls-tree', '-r', '--name-only', entry.commit])
-  const snapshotFiles = new Set(stdout.split('\n').filter(Boolean))
-  const { files: current } = await workspaceFiles(cwd, options.ignore, Number.POSITIVE_INFINITY)
-  const remove = current.filter((file) => !snapshotFiles.has(file)).length
+  const snapshotFiles = await snapshotPaths(gitDir, entry.commit)
+  const remove = (await removableFiles(cwd, entry, options, snapshotFiles)).length
   const tmpIndex = join(gitDir, `preview-${process.pid}-${Date.now()}`)
   try {
     const env = { ...process.env, GIT_INDEX_FILE: tmpIndex }
@@ -369,10 +467,10 @@ export function apply(ctx, config = {}) {
   }
   let chain = Promise.resolve()
 
-  // 会话启动：每个会话先拍一张 seq 0 的基线。回溯到「会话开始」的 boundary 比第一条
+  // 会话启动：根会话（含恢复会话）先拍一张 seq 0 的基线。回溯到「会话开始」的 boundary 比第一条
   // 消息还小，没有这张基线就命中不到快照，文件恢复会被整段跳过。已有该会话的快照
-  // （恢复会话）就不再重拍。回溯 fork 出的子会话不在这里拍：此刻文件还没放回去，
-  // 它的基线在 tui/rewind-done 恢复之后补（见下），否则「会话开始」记的是恢复前的状态。
+  // （恢复会话）就不再重拍。回溯 fork 出的子会话不拍：它的边界由 parentSession 链回
+  // 父/祖先会话的快照，fork 点状态不等于「会话开始」。
   ctx.on('session/created', (session) => {
     const cwd = session?.header?.cwd
     const sessionId = String(session?.id ?? '')
@@ -397,7 +495,7 @@ export function apply(ctx, config = {}) {
     if (!cwd || !sessionId || !Number.isFinite(seq)) return
     chain = chain.then(async () => {
       const skipped = await takeSnapshot(cwd, sessionId, seq, options)
-      if (skipped) ctx.logger?.warn('dsh-tui-rewind-files: 跳过快照（%s）：工作区文件太多，回溯不会提供文件恢复', skipped)
+      if (skipped) ctx.logger?.warn('dsh-tui-rewind-files: 跳过快照（%s）：回溯不会提供文件恢复', skipped)
     }).catch((error) => {
       ctx.logger?.warn('dsh-tui-rewind-files: snapshot failed: %o', error)
     })
@@ -409,6 +507,8 @@ export function apply(ctx, config = {}) {
       const sessionId = String(payload?.sessionId ?? '')
       const seq = Number(payload?.seq)
       if (!cwd || !Number.isFinite(seq)) return undefined
+      // 被 maxFiles 跳过标记挡住时这里返回 undefined，宿主就不显示文件恢复模式；
+      // done 侧仍会严格判定一次，作为确认后拒绝的兜底。
       const entry = await findSnapshot(cwd, sessionId, seq)
       if (!entry) return undefined
       const { overwrite, remove: removeCount } = await previewRestore(cwd, entry, options)
@@ -428,29 +528,26 @@ export function apply(ctx, config = {}) {
       const cwd = String(payload?.cwd ?? '')
       const sessionId = String(payload?.sourceSessionId ?? '')
       const seq = Number(payload?.boundarySeq)
-      let summary
-      if (payload?.mode === MODE_ID) {
-        summary = '没有可用的文件快照，工作区未改动'
-        if (cwd && Number.isFinite(seq)) {
-          const entry = await findSnapshot(cwd, sessionId, seq)
-          if (entry) {
-            const { restored, removed } = await restore(cwd, entry, options)
-            summary = `已恢复 ${restored} 个文件${removed > 0 ? `，删除 ${removed} 个此后的新文件` : ''}`
+      const mode = payload?.mode
+      // 找快照、恢复都排进 chain：restore 直接跑会和排队中的快照并发，
+      // 让快照拍下恢复中间态，把「消息发出时」的 tree 记成恢复后的旧内容。
+      const task = chain.then(async () => {
+        let summary
+        if (mode === MODE_ID) {
+          summary = '没有可用的文件快照，工作区未改动'
+          if (cwd && Number.isFinite(seq)) {
+            const entry = await findSnapshot(cwd, sessionId, seq)
+            if (entry) {
+              const { restored, removed } = await restore(cwd, entry, options)
+              summary = `已恢复 ${restored} 个文件${removed > 0 ? `，删除 ${removed} 个此后的新文件` : ''}`
+            }
           }
         }
-      }
-      // 回溯 fork 出的子会话的基线：文件已放回（选了文件恢复）或就是 fork 时的状态（没选）。
-      const child = String(payload?.childSessionId ?? '')
-      if (cwd && child) {
-        chain = chain.then(async () => {
-          const history = await readJournal(storeOf(cwd).journal)
-          if (history.some((entry) => entry.sessionId === child)) return
-          await takeSnapshot(cwd, child, 0, options)
-        }).catch((error) => {
-          ctx.logger?.warn('dsh-tui-rewind-files: fork baseline snapshot failed: %o', error)
-        })
-      }
-      return summary
+        return summary
+      })
+      // 链上一次失败不能让后续快照全部挂掉。
+      chain = task.then(() => {}, () => {})
+      return task
     })
   }
 
@@ -527,15 +624,43 @@ async function selfCheck() {
   await takeSnapshot(plain, 's4', 12, tiny)
   const afterTiny = await findSnapshot(plain, 's4', 12)
   if (!afterTiny || afterTiny.files > 3) throw new Error(`size cap: expected small tree, got ${afterTiny?.files}`)
+  if (!Array.isArray(afterTiny?.skipped) || !afterTiny.skipped.includes('big.bin')) throw new Error('size cap: oversized path not recorded')
+  await restore(plain, afterTiny, tiny)
+  if (!existsSync(join(plain, 'big.bin'))) throw new Error('size cap: oversized file was deleted by restore')
+  // 旧条目没有 skipped 字段：按当前大小保守保留，不把边界时就有的大文件当新增删掉。
+  await writeFile(join(plain, 'big2.bin'), Buffer.alloc(64))
+  const legacyPreview = await previewRestore(plain, { ...afterTiny, skipped: undefined }, tiny)
+  if (legacyPreview.remove !== 0) throw new Error(`size cap: legacy entry would remove big files ${JSON.stringify(legacyPreview)}`)
+  await rm(join(plain, 'big2.bin'), { force: true })
+  // 新条目即使没有超大文件也要落 skipped: []，否则快照后新建的大文件会被当成旧文件留下。
+  await rm(join(plain, 'big.bin'), { force: true })
+  await takeSnapshot(plain, 's4', 20, tiny)
+  const cleanSkipped = await findSnapshot(plain, 's4', 20)
+  if (!Array.isArray(cleanSkipped?.skipped) || cleanSkipped.skipped.length !== 0) throw new Error(`size cap: empty skipped not recorded ${JSON.stringify(cleanSkipped?.skipped)}`)
+  await writeFile(join(plain, 'big-new.bin'), Buffer.alloc(64))
+  await restore(plain, cleanSkipped, tiny)
+  if (existsSync(join(plain, 'big-new.bin'))) throw new Error('size cap: new oversized file survived restore')
 
   // 5) 文件数超上限：整体放弃，不拍半张快照
   const crowded = join(base, 'crowded')
   await mkdir(crowded, { recursive: true })
   await writeFile(join(crowded, 'a.txt'), 'a\n')
   await writeFile(join(crowded, 'b.txt'), 'b\n')
-  const capped = await takeSnapshot(crowded, 's5', 3, { ...options, maxFiles: 1 })
+  await takeSnapshot(crowded, 's5', 0, options)
+  const capped = await takeSnapshot(crowded, 's5', 8, { ...options, maxFiles: 1 })
   if (capped !== 'too-many-files') throw new Error(`maxFiles: expected skip, got ${capped}`)
-  if (await findSnapshot(crowded, 's5', 3)) throw new Error('maxFiles: snapshot should be skipped')
+  // 标记落在目标边界之后（8 > 3）：与这次回溯无关，仍可恢复 seq0。
+  if ((await findSnapshot(crowded, 's5', 3))?.seq !== 0) throw new Error('maxFiles: marker after boundary blocked restore')
+  // 标记条目不能打断增量快照的基线。
+  await writeFile(join(crowded, 'c.txt'), 'c\n')
+  await takeSnapshot(crowded, 's5', 12, options)
+  const crowdedTree = async (entry) => [...await snapshotPaths(storeOf(crowded).gitDir, entry.commit)].sort().join(',')
+  if (await crowdedTree(await findSnapshot(crowded, 's5', 12)) !== 'a.txt,b.txt,c.txt') throw new Error('maxFiles: marker broke delta snapshot')
+  // 标记落在候选快照（12）与目标边界（19）之间：必须拒绝，免得拿旧快照删文件。
+  await writeFile(join(crowded, 'd.txt'), 'd\n')
+  const cappedAgain = await takeSnapshot(crowded, 's5', 16, { ...options, maxFiles: 1 })
+  if (cappedAgain !== 'too-many-files') throw new Error(`maxFiles: expected second skip, got ${cappedAgain}`)
+  if (await findSnapshot(crowded, 's5', 19)) throw new Error('maxFiles: marker within boundary must block restore')
 
   // 6) 增量快照：只 add 改动的路径，树仍要完整（未改的留下、删掉的移除、新增的进入）
   const delta = join(base, 'delta')
@@ -547,10 +672,7 @@ async function selfCheck() {
   await rm(join(delta, 'a.txt'))
   await writeFile(join(delta, 'c.txt'), 'c1\n')
   await takeSnapshot(delta, 's6', 31, options)
-  const treeOf = async (entry) => {
-    const { stdout } = await git(['--git-dir', storeOf(delta).gitDir, 'ls-tree', '-r', '--name-only', entry.commit])
-    return stdout.split('\n').filter(Boolean).sort().join(',')
-  }
+  const treeOf = async (entry) => [...await snapshotPaths(storeOf(delta).gitDir, entry.commit)].sort().join(',')
   if (await treeOf(await findSnapshot(delta, 's6', 30)) !== 'a.txt,b.txt') throw new Error('delta snapshot 1: wrong tree')
   const preview = await internals.previewRestore(delta, await findSnapshot(delta, 's6', 30), options)
   if (preview.overwrite !== 2 || preview.remove !== 1) throw new Error(`previewRestore: wrong counts ${JSON.stringify(preview)}`)
@@ -571,17 +693,30 @@ async function selfCheck() {
     // 回溯到会话开始：boundary 小于链上所有快照的 seq，要退到最早的一份，而不是什么都不返回。
     const start = await findSnapshot(delta, 'child', 4)
     if (!start || start.sessionId !== 's6' || start.seq !== 30) throw new Error(`session start: wrong snapshot ${JSON.stringify(start)}`)
-    // 新会话的 seq 0 基线优先于祖先的最早快照。
+    // 旧 journal 兼容：fork 子会话曾拍过 seq 0 基线，必须被忽略，「会话开始」仍回到祖先基线。
     await takeSnapshot(delta, 'child', 0, options)
-    const own = await findSnapshot(delta, 'child', 4)
-    if (!own || own.sessionId !== 'child' || own.seq !== 0) throw new Error(`session baseline: wrong snapshot ${JSON.stringify(own)}`)
+    const legacyStart = await findSnapshot(delta, 'child', 4)
+    if (!legacyStart || legacyStart.sessionId !== 's6' || legacyStart.seq !== 30) throw new Error(`fork baseline: child seq 0 must be ignored, got ${JSON.stringify(legacyStart)}`)
+    if ((await findSnapshot(delta, 'child', 30))?.sessionId !== 's6') throw new Error('fork baseline: parent seq 30 shadowed')
+    // 子会话自己之后的事件快照照常可用。
+    await takeSnapshot(delta, 'child', 40, options)
+    const own = await findSnapshot(delta, 'child', 40)
+    if (!own || own.sessionId !== 'child' || own.seq !== 40) throw new Error(`session event: wrong snapshot ${JSON.stringify(own)}`)
   } finally {
     delete process.env.DSH_REWIND_FILES_SESSIONS
   }
 
-  // 8) 插件钩子：新会话拍 seq 0 基线；回溯 fork 的子会话基线要等文件恢复之后再拍。
+  // 8) 插件钩子：新会话拍 seq 0 基线；回溯 fork 的子会话不拍基线，边界沿 parentSession 回父会话快照。
   const hookWs = join(base, 'hooks')
   await mkdir(hookWs, { recursive: true })
+  const hookSessions = join(base, 'hook-sessions')
+  for (const [id, parent] of [['p1'], ['c1', 'p1']]) {
+    const dir = join(hookSessions, '--ws--', id)
+    await mkdir(dir, { recursive: true })
+    const header = JSON.stringify({ type: 'session', version: 4, id, ...(parent ? { parentSession: parent } : {}) })
+    await writeFile(join(dir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from(`${header}\n{}\n`)))
+  }
+  process.env.DSH_REWIND_FILES_SESSIONS = hookSessions
   const handlers = {}
   const decisions = {}
   apply({ on: (name, fn) => { (handlers[name] ??= []).push(fn) }, get: () => ({ subscribeDecision: (_ctx, name, fn) => { decisions[name] = fn } }) }, {})
@@ -597,26 +732,123 @@ async function selfCheck() {
       await new Promise((resolve) => setTimeout(resolve, 20))
     }
   }
+  const settleSeq = async (id, seq) => settle(async () => {
+    const entry = await findSnapshot(hookWs, id, seq)
+    return entry?.seq === seq ? entry : undefined
+  })
   await writeFile(join(hookWs, 'a.txt'), 'v1\n')
   created('p1')
-  if ((await settle(() => findSnapshot(hookWs, 'p1', 0))).seq !== 0) throw new Error('hook: new session has no seq 0 baseline')
+  if ((await settleSeq('p1', 0)).seq !== 0) throw new Error('hook: new session has no seq 0 baseline')
   await writeFile(join(hookWs, 'a.txt'), 'v2\n')
   handlers['session/event'][0]({ id: 'p1', header: { cwd: hookWs } }, { type: 'turn/end', seq: 9 })
-  await settle(() => findSnapshot(hookWs, 'p1', 9))
+  await settleSeq('p1', 9)
+  await writeFile(join(hookWs, 'a.txt'), 'v3\n')
+  handlers['session/event'][0]({ id: 'p1', header: { cwd: hookWs } }, { type: 'turn/end', seq: 20 })
+  await settleSeq('p1', 20)
+  // 在 fork 点回溯（边界 15，落在 p1 的 seq9 与 seq20 之间）：恢复目标 = p1 seq9 的 v2。
   created('c1', 'p1')
-  if (!/已恢复/.test(String(await decisions['tui/rewind-done']({ mode: MODE_ID, cwd: hookWs, sourceSessionId: 'p1', boundarySeq: 4, childSessionId: 'c1' })))) throw new Error('hook: rewind-done did not restore')
-  const childStart = await settle(async () => {
-    const entry = await findSnapshot(hookWs, 'c1', 4)
-    return entry?.sessionId === 'c1' ? entry : undefined
-  })
-  const { stdout: seen } = await git(['--git-dir', storeOf(hookWs).gitDir, 'show', `${childStart.commit}:a.txt`])
-  if (seen !== 'v1\n') throw new Error(`hook: fork baseline recorded ${JSON.stringify(seen)} (pre-restore state)`)
+  if (!/已恢复/.test(String(await decisions['tui/rewind-done']({ mode: MODE_ID, cwd: hookWs, sourceSessionId: 'p1', boundarySeq: 15, childSessionId: 'c1' })))) throw new Error('hook: rewind-done did not restore')
+  if ((await read(join(hookWs, 'a.txt'), 'utf8')) !== 'v2\n') throw new Error('hook: fork rewind did not restore parent seq9 state')
+  const hookJournal = await readJournal(storeOf(hookWs).journal)
+  if (hookJournal.some((entry) => entry.sessionId === 'c1')) throw new Error('hook: fork child must not record its own baseline')
+  // 子会话「会话开始」（最早继承消息之前，seq 4）：回到父会话起点 v1，而不是 fork 点的 v2。
+  const childStart = await findSnapshot(hookWs, 'c1', 4)
+  if (!childStart || childStart.sessionId !== 'p1' || childStart.seq !== 0) throw new Error(`hook: child start must hit parent seq 0, got ${JSON.stringify(childStart)}`)
+  const { stdout: seenStart } = await git(['--git-dir', storeOf(hookWs).gitDir, 'show', `${childStart.commit}:a.txt`])
+  if (seenStart !== 'v1\n') throw new Error(`hook: child start content ${JSON.stringify(seenStart)}`)
+  // 继承消息的边界 15：命中父会话 seq9 的 v2。
+  const childMid = await findSnapshot(hookWs, 'c1', 15)
+  if (!childMid || childMid.sessionId !== 'p1' || childMid.seq !== 9) throw new Error(`hook: child mid must hit parent seq 9, got ${JSON.stringify(childMid)}`)
   // 工作区已有旧会话的 journal 时，新会话也必须有自己的 seq 0（用户报的 bug 就是这条）。
   await writeFile(join(hookWs, 'a.txt'), 'v3\n')
   created('p2')
-  if ((await settle(() => findSnapshot(hookWs, 'p2', 0))).sessionId !== 'p2') throw new Error('hook: new session took no baseline when journal already existed')
+  if ((await settleSeq('p2', 0)).sessionId !== 'p2') throw new Error('hook: new session took no baseline when journal already existed')
+  delete process.env.DSH_REWIND_FILES_SESSIONS
 
-  console.log('ok: git / plain dir / retention / size cap / maxFiles / preview / hooks')
+  // 9) 非 ASCII 路径：ls-tree -z 取原始路径，中文/空格文件既不被漏掉也不会被当成新增删掉
+  const uni = join(base, 'uni 中文 目录')
+  await mkdir(join(uni, 'sub dir'), { recursive: true })
+  await git(['init', '--quiet', uni])
+  await writeFile(join(uni, '中文 文件.txt'), 'old\n')
+  await writeFile(join(uni, 'sub dir', '空 格.txt'), 'old2\n')
+  await takeSnapshot(uni, 'u1', 0, options)
+  const uniEntry = await findSnapshot(uni, 'u1', 0)
+  if (!uniEntry) throw new Error('unicode: snapshot not found')
+  await writeFile(join(uni, '中文 文件.txt'), 'new\n')
+  await writeFile(join(uni, 'sub dir', '空 格.txt'), 'new2\n')
+  await restore(uni, uniEntry, options)
+  if ((await read(join(uni, '中文 文件.txt'), 'utf8')) !== 'old\n') throw new Error('unicode: 中文 path not restored')
+  if ((await read(join(uni, 'sub dir', '空 格.txt'), 'utf8')) !== 'old2\n') throw new Error('unicode: spaced path not restored')
+  // 9b) 符号链接：文件/目录/断链都进快照并被恢复保留；快照后新建的链接照常删除
+  const links = join(base, 'links')
+  await mkdir(join(links, 'sub'), { recursive: true })
+  await writeFile(join(links, 'target.txt'), 't0\n')
+  await symlink('target.txt', join(links, 'file-link'))
+  await symlink('sub', join(links, 'dir-link'))
+  await symlink('missing', join(links, 'broken-link'))
+  await takeSnapshot(links, 'l1', 0, options)
+  const linkEntry = await findSnapshot(links, 'l1', 0)
+  if (!linkEntry) throw new Error('symlink: snapshot not found')
+  await writeFile(join(links, 'target.txt'), 't1\n')
+  await symlink('target.txt', join(links, 'new-link'))
+  await restore(links, linkEntry, options)
+  for (const name of ['file-link', 'dir-link', 'broken-link']) {
+    const info = await lstat(join(links, name)).catch(() => undefined)
+    if (!info?.isSymbolicLink()) throw new Error(`symlink: ${name} lost`)
+  }
+  if ((await read(join(links, 'target.txt'), 'utf8')) !== 't0\n') throw new Error('symlink: target not restored')
+  if (await lstat(join(links, 'new-link')).then(() => true, () => false)) throw new Error('symlink: new link survived restore')
+
+  // 10) 空工作区：基线也要落空树，「回溯到会话开始」后工作区回到空
+  const empty = join(base, 'empty')
+  await mkdir(empty, { recursive: true })
+  await takeSnapshot(empty, 'e1', 0, options)
+  const emptyEntry = await findSnapshot(empty, 'e1', 0)
+  if (!emptyEntry || emptyEntry.files !== 0) throw new Error(`empty: no empty-tree baseline ${JSON.stringify(emptyEntry)}`)
+  await mkdir(join(empty, 'made'), { recursive: true })
+  await writeFile(join(empty, 'made', 'x.txt'), 'x\n')
+  await writeFile(join(empty, 'y.txt'), 'y\n')
+  const emptyUndo = await restore(empty, emptyEntry, options)
+  if (emptyUndo.removed !== 2) throw new Error(`empty: wrong remove count ${JSON.stringify(emptyUndo)}`)
+  if ((await readdir(empty)).length !== 0) throw new Error(`empty: workspace not cleared ${JSON.stringify(await readdir(empty))}`)
+
+  // 11) 回溯与排队快照串行：done 必须等 chain 上正在跑的快照落盘后再恢复
+  const raceWs = join(base, 'race')
+  await mkdir(raceWs, { recursive: true })
+  await writeFile(join(raceWs, 'a.txt'), 'r0\n')
+  await takeSnapshot(raceWs, 'r1', 0, options)
+  if ((await findSnapshot(raceWs, 'r1', 0))?.seq !== 0) throw new Error('race: baseline missing')
+  await settle(() => findSnapshot(raceWs, 'r1', 0))
+  await writeFile(join(raceWs, 'a.txt'), 'r1\n')
+  handlers['session/event'][0]({ id: 'r1', header: { cwd: raceWs } }, { type: 'turn/end', seq: 12 })
+  await settle(() => findSnapshot(raceWs, 'r1', 12))
+  await writeFile(join(raceWs, 'a.txt'), 'r2\n')
+  let raceSummary
+  if (process.platform !== 'win32') {
+    const bin = join(base, 'slow-git')
+    const realGit = (await exec('which', ['git'])).stdout.trim()
+    await mkdir(bin, { recursive: true })
+    await writeFile(join(bin, 'git'), `#!/bin/sh\nif [ "$5" = "add" ]; then sleep 0.4; fi\nexec "${realGit}" "$@"\n`, { mode: 0o755 })
+    const path = process.env.PATH
+    process.env.PATH = `${bin}:${path}`
+    try {
+      handlers['session/event'][0]({ id: 'r1', header: { cwd: raceWs } }, { type: 'user/message', seq: 20 })
+      await new Promise((resolve) => setTimeout(resolve, 100)) // 此时快照卡在 git add 里
+      raceSummary = await decisions['tui/rewind-done']({ mode: MODE_ID, cwd: raceWs, sourceSessionId: 'r1', boundarySeq: 3 })
+    } finally {
+      process.env.PATH = path
+    }
+  }
+  if (raceSummary !== undefined) {
+    // done 返回时排队中的快照必须已经按恢复前的内容（r2）落盘，而不是恢复后的 r0。
+    const raced = await findSnapshot(raceWs, 'r1', 20)
+    if (!raced || raced.seq !== 20) throw new Error('race: queued snapshot missing after rewind-done')
+    const { stdout: racedFile } = await git(['--git-dir', storeOf(raceWs).gitDir, 'show', `${raced.commit}:a.txt`])
+    if (racedFile !== 'r2\n') throw new Error(`race: queued snapshot captured ${JSON.stringify(racedFile)}`)
+    if ((await read(join(raceWs, 'a.txt'), 'utf8')) !== 'r0\n') throw new Error('race: workspace not restored')
+  }
+
+  console.log('ok: git / plain dir / retention / size cap / maxFiles / preview / hooks / unicode / symlink / empty ws / queued snapshot')
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
