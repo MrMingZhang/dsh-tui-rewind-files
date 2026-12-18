@@ -3,7 +3,7 @@
   "version": "0.7.2",
   "description": "File restore for dsh-TUI's built-in rewind: snapshot the workspace per user message, restore it on a rewind.",
   "license": "MIT",
-  "author": "songludan",
+  "author": "MrMingZhang",
   "homepage": "https://github.com/MrMingZhang/dsh-tui-rewind-files#readme",
   "bugs": {
     "url": "https://github.com/MrMingZhang/dsh-tui-rewind-files/issues"
