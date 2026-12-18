@@ -8,7 +8,7 @@
 # entirely rather than half-taken, because restore deletes files it did not see.
 - insert:
     - id: rewind-files
-      name: 'dsh-tui-rewind-files'
+      name: '@mrmingzhang/dsh-tui-rewind-files'
       config:
         keep: 200
         retentionDays: 14
