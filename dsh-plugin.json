@@ -3,7 +3,7 @@
   "manifestVersion": "0.15",
   "id": "dsh-tui-rewind-files",
   "name": "dsh-tui-rewind-files",
-  "version": "0.7.5",
+  "version": "0.7.6",
   "facets": {
     "host": {
       "entry": "index.js",

@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.7.6] - 2026-12-21
+
+### Fixed
+
+- 回溯菜单里不出现「回退会话并恢复文件」：组件准入在权限未授权时返回 `waiting_authorization`，`subscribeDecision` 抛 `COMPONENT_NOT_ADMITTED`，插件原先重试 10 秒后静默放弃。重试窗口延长到 30 秒以覆盖宿主准入轮次；失败告警直接说明缺授权时在 `~/.dsh-tui/extension-grants.json` 的 `grants` 下补 `session.rewind.intercept@tui/rewind-prompt` 并重启 dsh-TUI。
+- `README.md` 的授权说明给出可复制的 `extension-grants.json` 配置，并说明未授权时不报错、只是菜单里没有文件恢复项，保存后需重启 dsh-TUI。
+
 ## [0.7.5] - 2026-12-19
 
 ### Fixed
