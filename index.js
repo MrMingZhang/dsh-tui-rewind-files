@@ -563,11 +563,17 @@ export function apply(ctx, config = {}) {
     try {
       register(host)
     } catch (error) {
-      if (error?.code === 'COMPONENT_NOT_ADMITTED' && attempts < 40) {
+      // 准入由宿主在启动时串行完成（dsh-tui 自身重试约 20s），给足窗口再放弃。
+      if (error?.code === 'COMPONENT_NOT_ADMITTED' && attempts < 120) {
         attempts += 1
         return setTimeout(bind, 250)
       }
-      ctx.logger?.warn('dsh-tui-rewind-files: 决策处理器注册失败，回溯不提供文件恢复：%o', error)
+      ctx.logger?.warn(
+        'dsh-tui-rewind-files: 决策处理器注册失败（%s），回溯菜单不会出现文件恢复项；' +
+          '若为 COMPONENT_NOT_ADMITTED，通常是缺授权：在 ~/.dsh-tui/extension-grants.json 的 grants 下为 ' +
+          'dsh-tui-rewind-files 加 { "name": "session.rewind.intercept", "scope": "tui/rewind-prompt" } 后重启 dsh-TUI',
+        error?.code ?? error
+      )
     }
   }
   bind()

@@ -38,7 +38,20 @@ dsh plugin --profile dsh-tui add file:/absolute/path/to/dsh-tui-rewind-files
 
 ### 首次使用：授予权限
 
-插件在 `dsh-plugin.json` 里声明了 `session.rewind.intercept`（scope `tui/rewind-prompt`）。dsh-TUI 需要该组件的授权才会加载决策处理器；按 `/plugin` 面板的提示授予，或写入 `~/.dsh-tui/extension-grants.json`。
+插件在 `dsh-plugin.json` 里声明了 `session.rewind.intercept`（scope `tui/rewind-prompt`），该权限的默认值是 `deny`。dsh-TUI 启动时用它做组件准入，没有授权时**准入不通过，决策处理器根本不会注册**——表现就是回溯菜单里只有自带的会话回退、没有「回退会话并恢复文件」，也没有报错。授权方式：在 `~/.dsh-tui/extension-grants.json` 里写入
+
+```json
+{
+  "grants": {
+    "dsh-tui-rewind-files": [
+      { "name": "session.rewind.intercept", "scope": "tui/rewind-prompt" }
+    ]
+  },
+  "denies": {}
+}
+```
+
+保存后**重启 dsh-TUI**（准入在一次进程生命周期内只做一轮）。
 
 ## 使用
 
